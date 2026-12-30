@@ -38,8 +38,12 @@ jobs:
           CHECK_WORKER: "https://check.365022279.workers.dev/check?sstp=vpn:vpn@"
           CHECK_CONCURRENCY: "32"
           CHECK_TIMEOUT: "90"
-          # 优选域名池（覆盖 vpngate.py 内置默认值, 来源: bestcf 候选 + 本地 TLS 测速）
-          EDGE_HOSTS: "cf.itv888.cn:443,cf.yj250.bond:443,ncc.gov.ng:443,lt.1930812.xyz:443,www.nomios.com:443,shen6011.pages.dev:443,openai.com:443,cdn.nodeimage.com:443,rankmath.com:443,cdn.555586.xyz:443,www.dbs.com.sg:443,www.hypixel.net:443,cf.92555.xyz:443,www.oopt.eu.cc:443"
+          # 速度门槛：官方标称速度低于 20 Mbps 的节点直接淘汰（节点不足时自动放宽到 10/0）
+          MIN_SPEED_MBPS: "20"
+          # 只发布实测+标称综合最快的 15 个节点
+          MAX_PUBLISH_NODES: "15"
+          # 优选域名池（覆盖 vpngate.py 内置默认值, 2026-12-30 本机 TLS 实测 TOP14, 28 候选中 11 个已失效被剔除）
+          EDGE_HOSTS: "www.dbs.com.sg:443,openai.com:443,cdn.204910.best:443,shen6011.pages.dev:443,www.hypixel.net:443,rankmath.com:443,saas.sin.fan:443,cf.877774.xyz:443,www.nomios.com:443,cdn.555586.xyz:443,lt.1930812.xyz:443,ncc.gov.ng:443,p.etime.vip:443,cmcc.vvvv.ee:443"
 
       - name: Ensure GitHub Pages is enabled (one-time auto setup)
         run: |

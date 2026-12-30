@@ -289,6 +289,8 @@ class Config:
     min_success_ratio: float
     max_residential_per_country: int
     max_datacenter_per_country: int
+    min_speed_mbps: float
+    max_publish_nodes: int
 
     @classmethod
     def load(cls) -> "Config":
@@ -323,6 +325,8 @@ class Config:
             min_success_ratio=_env_float("MIN_SUCCESS_RATIO", 0.0, minimum=0.0),
             max_residential_per_country=_env_int("MAX_RESIDENTIAL_PER_COUNTRY", 20),
             max_datacenter_per_country=_env_int("MAX_DATACENTER_PER_COUNTRY", 10),
+            min_speed_mbps=_env_float("MIN_SPEED_MBPS", 20.0, minimum=0.0),
+            max_publish_nodes=_env_int("MAX_PUBLISH_NODES", 15),
         )
 
 
@@ -405,6 +409,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
     idx_short = pick("countryshort", default=6)
     idx_ping = pick("ping")
     idx_score = pick("score")
+    idx_speed = pick("speed")
     idx_config = pick("openvpn_configdata_base64")
     if idx_config is None:
         idx_config = next(
@@ -446,6 +451,7 @@ def parse_csv(text: str) -> list[dict[str, Any]]:
                 "config_b64": cell(idx_config),
                 "ping": to_int(idx_ping),
                 "score": to_int(idx_score),
+                "speed": to_int(idx_speed),
             }
         )
     return rows
@@ -490,6 +496,7 @@ def parse_mirror_json(data: Any) -> list[dict[str, Any]]:
                 ).strip(),
                 "ping": as_int("ping"),
                 "score": as_int("score"),
+                "speed": as_int("speed"),
             }
         )
     return rows
@@ -507,6 +514,7 @@ class Node:
     country_code: str
     ping: int | None = None
     score: int | None = None
+    speed: int | None = None  # 官方标称吞吐 (bps)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -517,6 +525,7 @@ class Node:
             "country_code": self.country_code,
             "ping": self.ping,
             "score": self.score,
+            "speed_mbps": round(self.speed / 1_000_000, 1) if self.speed else None,
         }
 
 
@@ -555,6 +564,7 @@ def to_sstp_nodes(rows: Iterable[dict[str, Any]]) -> list[Node]:
                 country_code=(row.get("country_short") or "").strip().upper(),
                 ping=row.get("ping"),
                 score=row.get("score"),
+                speed=row.get("speed"),
             )
         )
     return nodes
@@ -573,11 +583,27 @@ def dedupe_nodes(nodes: Iterable[Node]) -> list[Node]:
 
 
 def prioritize(nodes: list[Node]) -> list[Node]:
-    """按 Ping 升序、Score 降序预排序，让抽样先测质量更好的节点。"""
+    """按官方标称速度降序、Ping 升序预排序，优先检测质量更好的节点。"""
     return sorted(
         nodes,
-        key=lambda n: (n.ping is None, n.ping or 0, -(n.score or 0), n.host),
+        key=lambda n: (n.speed is None, -(n.speed or 0), n.ping is None, n.ping or 0, n.host),
     )
+
+
+def filter_by_speed(nodes: list[Node], min_speed_mbps: float) -> list[Node]:
+    """按官方标称速度粗筛；节点不足时逐级放宽阈值，保证可用数量。"""
+    thresholds = [min_speed_mbps, min_speed_mbps / 2, 0.0]
+    floor = 10  # 低于此数量则放宽阈值
+    for threshold in thresholds:
+        kept = [n for n in nodes if n.speed is not None and n.speed >= threshold * 1_000_000]
+        if threshold == 0.0:
+            kept = [n for n in nodes if n.speed is None] + kept
+            log("SPEED FILTER", f"阈值 {threshold:.0f} Mbps（含未知速度），保留 {len(kept)} 个")
+            return kept
+        log("SPEED FILTER", f"阈值 {threshold:.0f} Mbps，保留 {len(kept)} 个")
+        if len(kept) >= floor:
+            return kept
+    return nodes
 
 
 # ---------------------------------------------------------------------------
@@ -828,34 +854,38 @@ def build_outputs(
 def build_nodes_text(data: dict[str, Any], edge_hosts: list[str], cfg: Config) -> str:
     if not edge_hosts:
         raise ConfigError("优选入口池为空，无法生成 nodes.txt")
+    # 全局速度排名：住宅优先 → 官方标称速度降序 → 实测延迟升序
+    available = [n for group in data["countries"].values() for n in group["nodes"]]
+    ranked = sorted(
+        available,
+        key=lambda n: (
+            n.get("residential") != "residential",
+            -(n.get("speed_mbps") or 0),
+            n.get("latency_ms") if n.get("latency_ms") is not None else 10**9,
+        ),
+    )
+    if cfg.max_publish_nodes > 0:
+        ranked = ranked[: cfg.max_publish_nodes]
+
     lines: list[str] = []
     seen_links: set[str] = set()
+    counters: dict[tuple[str, str], int] = {}
     index = 0
-    ordered = sorted(
-        data["countries"].items(),
-        key=lambda kv: (-int(kv[1].get("count") or 0), str(kv[1].get("code") or kv[0])),
-    )
-    for code, group in ordered:
-        name = COUNTRY_ZH.get(code) or group.get("name") or code
-        nodes = sorted(
-            group["nodes"],
-            key=lambda n: (n.get("residential") != "residential", n.get("latency_ms") is None, n.get("latency_ms") or 0),
-        )
-        residential = [n for n in nodes if n.get("residential") == "residential"]
-        others = [n for n in nodes if n.get("residential") != "residential"]
-        chosen = residential[: cfg.max_residential_per_country] + others[: cfg.max_datacenter_per_country]
-        counters = {"residential": 0, "datacenter": 0, "unknown": 0}
-        for node in chosen:
-            link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
-            if link in seen_links:
-                continue
-            seen_links.add(link)
-            kind_key = node.get("residential") if node.get("residential") in counters else "unknown"
-            counters[kind_key] += 1
-            kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
-            entry = edge_hosts[index % len(edge_hosts)]
-            index += 1
-            lines.append(f"{entry}#{sanitize_remark(f'{name}-{kind}-{counters[kind_key]:02d}')}${link}")
+    for node in ranked:
+        link = f"sstp://vpn:vpn@{node['host']}:{node['port']}"
+        if link in seen_links:
+            continue
+        seen_links.add(link)
+        code = (node.get("country_code") or "").upper() or "??"
+        name = COUNTRY_ZH.get(code) or node.get("country") or code
+        kind_key = node.get("residential") if node.get("residential") in ("residential", "datacenter", "unknown") else "unknown"
+        counters[(code, kind_key)] = counters.get((code, kind_key), 0) + 1
+        kind = {"residential": "住宅", "datacenter": "机房", "unknown": "未知"}[kind_key]
+        speed_tag = f"-{node['speed_mbps']:.0f}M" if node.get("speed_mbps") else ""
+        entry = edge_hosts[index % len(edge_hosts)]
+        index += 1
+        remark = f"{name}-{kind}-{counters[(code, kind_key)]:02d}{speed_tag}"
+        lines.append(f"{entry}#{sanitize_remark(remark)}${link}")
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -947,7 +977,8 @@ def main() -> None:
     if sstp_count == 0:
         die("VPN GATE", f"从 {raw_count} 个原始节点中没有解析出任何 SSTP(TCP) 节点")
 
-    unique_nodes = prioritize(dedupe_nodes(sstp_nodes))
+    unique_nodes = filter_by_speed(dedupe_nodes(sstp_nodes), cfg.min_speed_mbps)
+    unique_nodes = prioritize(unique_nodes)
     if cfg.max_check_nodes > 0:
         unique_nodes = unique_nodes[: cfg.max_check_nodes]
 
